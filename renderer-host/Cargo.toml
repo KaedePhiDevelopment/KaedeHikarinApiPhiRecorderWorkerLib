@@ -16,7 +16,7 @@ macroquad = { git = "https://github.com/AntiLeave/macroquad", default-features =
 num-complex = "0.4.6"
 phi-recorder-protocol = { path = "../renderer-protocol" }
 phi-recorder-core = { path = "../renderer-core" }
-phire = { git = "https://github.com/KaedePhiDevelopment/phire", rev = "d9e89fca81510ead416513e6eff994e91d27c4fd", package = "phire", default-features = false, features = ["log", "video", "silent-audio"] }
+phire = { git = "https://github.com/KaedePhiDevelopment/phire-worker", rev = "d9e89fca81510ead416513e6eff994e91d27c4fd", package = "phire", default-features = false, features = ["log", "video", "silent-audio"] }
 realfft = { version = "3.5.0", features = ["avx", "sse"] }
 sasa = { git = "https://github.com/KaedePhiDevelopment/sasa", rev = "931bc55d0d1e4b3ec150c18f1a2a51ace8cf7847", default-features = false, features = ["cpal"] }
 serde_json = "1.0.138"

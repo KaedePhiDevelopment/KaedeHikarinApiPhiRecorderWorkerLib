@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use macroquad::prelude::*;
 use phire::{
     core::{MSRenderTarget, ResourcePack},
+    ext::SafeTexture,
     fs::FileSystem,
     scene::{BasicPlayer, GameMode, GameScene, LoadingScene, Main},
     time::TimeManager,
@@ -74,6 +75,38 @@ pub struct PreparedFrameRenderer {
 /// 无加载画面时依次为 游戏、结算；有加载画面时依次为 加载、游戏、结算。
 fn scene_uses_msaa_target(scene_index: u32) -> bool {
     matches!(scene_index, 1 | 3)
+}
+
+/// 读取并解码玩家头像。头像只是装饰：文件不存在、无法解码时返回 None，
+/// 由游戏使用默认头像，同时打印原因便于排查，不让渲染失败。
+fn load_player_avatar(path: Option<&Path>) -> Option<SafeTexture> {
+    let path = path?;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!(
+                "renderer-host: read player avatar {}: {error}, using default avatar",
+                path.display()
+            );
+            return None;
+        }
+    };
+    // 先用 image 解码，失败时返回错误；Texture2D::from_file_with_format 遇到坏图会 panic
+    match decode_avatar_image(&bytes) {
+        Ok(image) => Some(SafeTexture::from(image)),
+        Err(error) => {
+            eprintln!(
+                "renderer-host: decode player avatar {}: {error}, using default avatar",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// 解码头像并返回其原始尺寸；与 `load_player_avatar` 共用同一套解码逻辑，便于在没有图形环境时测试。
+fn decode_avatar_image(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
+    image::load_from_memory(bytes)
 }
 
 impl PreparedFrameRenderer {
@@ -155,7 +188,7 @@ impl PreparedFrameRenderer {
         )?];
         let painter = TextPainter::new(fonts);
         let player = BasicPlayer {
-            avatar: None,
+            avatar: load_player_avatar(config.player_avatar.as_deref()),
             id: 0,
             rks: config.player_rks,
         };
@@ -296,5 +329,46 @@ impl PreparedFrameRenderer {
 
     pub fn encoder_plan(&self) -> &VideoEncoderPlan {
         &self.encoder_plan
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut out, image::ImageOutputFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn decodes_png_avatar_with_original_size() {
+        let image = decode_avatar_image(&png_bytes(8, 6)).unwrap();
+        assert_eq!((image.width(), image.height()), (8, 6));
+    }
+
+    #[test]
+    fn decodes_avatar_regardless_of_missing_file_extension() {
+        // Worker 把头像保存为没有后缀的 "avatar" 文件，格式必须靠内容识别
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("avatar");
+        std::fs::write(&path, png_bytes(4, 4)).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(decode_avatar_image(&bytes).is_ok());
+    }
+
+    #[test]
+    fn corrupt_avatar_fails_to_decode_instead_of_panicking() {
+        assert!(decode_avatar_image(b"definitely not an image").is_err());
+    }
+
+    #[test]
+    fn missing_avatar_path_yields_no_avatar() {
+        assert!(load_player_avatar(None).is_none());
+        assert!(load_player_avatar(Some(Path::new("Z:/definitely/missing/avatar"))).is_none());
     }
 }

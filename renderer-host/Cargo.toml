@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.95"
 async-trait = "0.1"
+image = "0.24"
 macroquad = { git = "https://github.com/AntiLeave/macroquad", default-features = false }
 num-complex = "0.4.6"
 phi-recorder-protocol = { path = "../renderer-protocol" }

@@ -1,4 +1,8 @@
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -6,7 +10,7 @@ use macroquad::prelude::*;
 use phire::{
     core::{MSRenderTarget, ResourcePack},
     fs::FileSystem,
-    scene::{BasicPlayer, GameMode, GameScene, Main},
+    scene::{BasicPlayer, GameMode, GameScene, LoadingScene, Main},
     time::TimeManager,
     ui::{FontArc, TextPainter},
 };
@@ -53,6 +57,9 @@ impl FileSystem for EmptyExtraFileSystem {
 pub struct PreparedFrameRenderer {
     main: Main,
     target: Rc<MSRenderTarget>,
+    /// 当前场景是否渲染在多重采样目标上；为 true 时每帧末需要 blit 到输出目标。
+    msaa: Rc<Cell<bool>>,
+    render_loading: bool,
     time: Rc<RefCell<f64>>,
     painter: TextPainter,
     audio_plan: AudioPlan,
@@ -60,6 +67,13 @@ pub struct PreparedFrameRenderer {
     width: u32,
     height: u32,
     fps: u32,
+}
+
+/// 按场景进入顺序选择渲染目标，与上游 Phi-Recorder 保持一致：
+/// 第 1、3 个进入的场景渲染到多重采样目标（需要 blit），其余直接渲染到输出目标。
+/// 无加载画面时依次为 游戏、结算；有加载画面时依次为 加载、游戏、结算。
+fn scene_uses_msaa_target(scene_index: u32) -> bool {
+    matches!(scene_index, 1 | 3)
 }
 
 impl PreparedFrameRenderer {
@@ -154,52 +168,78 @@ impl PreparedFrameRenderer {
             let time = Rc::clone(&time);
             Box::new(move || *time.borrow())
         });
-        let (illustration, background) = phire::scene::LoadingScene::load_background(
-            &mut filesystem,
-            &phire_config,
-            &info.illustration,
-        )
-        .await
-        .unwrap_or_else(|_| {
-            let black = Texture2D::from_rgba8(1, 1, &[0, 0, 0, 255]);
-            (black.clone(), black)
-        });
-        let main = Main::new(
-            Box::new(
-                GameScene::new(
-                    Some((chart, format)),
-                    GameMode::Normal,
-                    info,
-                    phire_config,
-                    filesystem,
-                    Some(player),
-                    background.into(),
-                    illustration.into(),
-                    None,
-                    None,
-                    None,
-                )
-                .await?,
-            ),
-            time_manager,
-            {
-                let target = Rc::clone(&target);
-                let mut count = 0;
-                move || {
-                    count += 1;
-                    if count == 1 || count == 3 {
-                        Some(target.input())
-                    } else {
-                        Some(target.output())
-                    }
+        let msaa = Rc::new(Cell::new(false));
+        let target_chooser = {
+            let target = Rc::clone(&target);
+            let msaa = Rc::clone(&msaa);
+            let mut scene_index = 0u32;
+            move || {
+                scene_index += 1;
+                if scene_uses_msaa_target(scene_index) {
+                    msaa.set(true);
+                    Some(target.input())
+                } else {
+                    msaa.set(false);
+                    Some(target.output())
                 }
-            },
-        )
-        .await?;
+            }
+        };
+        let mut main = if config.render_loading {
+            // 渲染加载画面时由 LoadingScene 负责加载背景，并在结束后切换到游戏场景，
+            // 这样画面时间线才能与音频中预留的加载时长一致。
+            let scene = LoadingScene::new(
+                Some((chart, format)),
+                GameMode::Normal,
+                info,
+                &phire_config,
+                filesystem,
+                Some(player),
+                None,
+                None,
+                None,
+            )
+            .await?;
+            Main::new(Box::new(scene), time_manager, target_chooser).await?
+        } else {
+            let (illustration, background) = LoadingScene::load_background(
+                &mut filesystem,
+                &phire_config,
+                &info.illustration,
+            )
+            .await
+            .unwrap_or_else(|_| {
+                let black = Texture2D::from_rgba8(1, 1, &[0, 0, 0, 255]);
+                (black.clone(), black)
+            });
+            let scene = GameScene::new(
+                Some((chart, format)),
+                GameMode::Normal,
+                info,
+                phire_config,
+                filesystem,
+                Some(player),
+                background.into(),
+                illustration.into(),
+                None,
+                None,
+                None,
+            )
+            .await?;
+            Main::new(Box::new(scene), time_manager, target_chooser).await?
+        };
+        main.top_level = false;
+        main.viewport = Some((
+            0,
+            0,
+            config.resolution.width as i32,
+            config.resolution.height as i32,
+        ));
         Ok((
             Self {
                 main,
                 target,
+                msaa,
+                render_loading: config.render_loading,
                 time,
                 painter,
                 audio_plan,
@@ -215,11 +255,22 @@ impl PreparedFrameRenderer {
     }
 
     pub fn render_one_frame(&mut self, time_seconds: f64) -> Result<()> {
-        *self.time.borrow_mut() = time_seconds;
+        *self.time.borrow_mut() = time_seconds.max(0.0);
+        let mut gl = unsafe { get_internal_gl() };
+        gl.quad_gl
+            .render_pass(Some(self.target.output().render_pass.raw_miniquad_id()));
         self.main.update()?;
         self.main.render(&mut self.painter)?;
-        unsafe { get_internal_gl().flush() };
-        self.target.blit();
+        if self.render_loading && time_seconds <= LoadingScene::TOTAL_TIME {
+            // 与上游一致：加载画面期间追加一次空绘制，确保批次被提交
+            draw_rectangle(0., 0., 0., 0., Color::default());
+        }
+        gl.flush();
+        // 只有渲染在多重采样目标上的场景才需要 blit；结算画面直接画在输出目标上，
+        // 此时再 blit 会用输入目标里的旧内容覆盖它
+        if self.msaa.get() {
+            self.target.blit();
+        }
         Ok(())
     }
 
